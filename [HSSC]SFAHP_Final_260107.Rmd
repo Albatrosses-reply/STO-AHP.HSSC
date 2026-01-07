@@ -1,0 +1,1795 @@
+---
+title: "IC-FSAHP Analysis for STO Platform Evaluation"
+author: "Based on Sitorus et al. (2019)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  fig.height = 8,
+  fig.width = 10,
+  warning = FALSE,
+  message = FALSE,
+  echo = TRUE
+)
+```
+
+# Introduction
+
+This analysis implements the **Integrated Constrained Fuzzy Stochastic Analytic Hierarchy Process (IC-FSAHP)** method developed by Sitorus, Cilliers, & Brito-Parada (2019) for multi-criteria decision making under uncertainty with multiple decision makers.
+
+## Reference
+
+> Sitorus, F., Cilliers, J.J., & Brito-Parada, P.R. (2019). An integrated constrained fuzzy stochastic analytic hierarchy process method with application to the choice problem. *Expert Systems with Applications*, 138, 112822. https://doi.org/10.1016/j.eswa.2019.112822
+
+# Package Installation
+
+```{r packages, message=FALSE, warning=FALSE}
+# =============================================================================
+# Package Installation and Loading
+# =============================================================================
+packages <- c(
+  "readr", "janitor", "dplyr", "tidyr", "stringr",
+  "knitr", "kableExtra", "openxlsx", "purrr", 
+  "ggplot2", "scales", "ggrepel", "patchwork", 
+  "treemapify", "progress", "ggridges"
+)
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE, quietly = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+
+theme_set(theme_minimal(base_size = 12))
+cat("✓ Environment setup complete\n")
+```
+
+# Parameter Settings
+
+```{r parameters}
+# =============================================================================
+# User-Defined Parameters
+# =============================================================================
+params <- list(
+  data_file = "sto_data_raw.csv",
+  
+  exclude_experts = c(),  # 예: c("p010", "p012", "p026")
+  
+  # AHP settings
+  cr_threshold = 0.1,
+  
+  # IC-FSAHP settings
+  n_iterations = 10000,
+  confidence_level = 0.95,
+  
+  # Constrained FAHP settings
+  max_combinations = 1024,
+  
+  # [FIX #7] Global weight calculation method
+  global_weight_method = "bootstrap",
+  
+  # Column names in data
+  col_level = "Level",
+  col_parent = "Parent",  
+  col_a = "Factor1",
+  col_b = "Factor2"
+)
+
+# Color palette for upper factors
+color_upper <- c(
+  "Perceived Investment Return" = "#00AFBB",
+  "System Security Quality" = "#E7B800", 
+  "Perceived Ease of Use" = "#FC4E07",
+  "Regulatory Supportiveness" = "#003f5c"
+)
+
+# Output paths
+output_paths <- list(
+  figures = "figures_icfsahp/",
+  tables = "tables_icfsahp/",
+  reports = "reports_icfsahp/"
+)
+
+for(path in output_paths) {
+  if(!dir.exists(path)) dir.create(path, recursive = TRUE)
+}
+
+cat("✓ Parameter settings complete\n")
+cat(sprintf("  - Excluded experts: %s\n", 
+            ifelse(length(params$exclude_experts) > 0, 
+                   paste(params$exclude_experts, collapse = ", "), 
+                   "None")))
+```
+
+# IC-FSAHP Core Functions
+
+## TFN Operations
+
+```{r tfn_functions}
+# =============================================================================
+# TFN (Triangular Fuzzy Number) Operations
+# Based on Eqs. (2)-(8) in Sitorus et al. (2019)
+# =============================================================================
+
+create_tfn <- function(l, m, u) {
+  list(l = l, m = m, u = u)
+}
+
+tfn_reciprocal <- function(a) {
+  if (is.null(a) || any(is.na(c(a$l, a$m, a$u))) || any(c(a$l, a$m, a$u) == 0)) {
+    return(create_tfn(NA, NA, NA))
+  }
+  create_tfn(1/a$u, 1/a$m, 1/a$l)
+}
+
+tfn_add <- function(a, b) {
+  create_tfn(a$l + b$l, a$m + b$m, a$u + b$u)
+}
+
+tfn_multiply <- function(a, b) {
+  create_tfn(a$l * b$l, a$m * b$m, a$u * b$u)
+}
+
+tfn_divide <- function(a, b) {
+  create_tfn(a$l / b$u, a$m / b$m, a$u / b$l)
+}
+
+tfn_geometric_mean <- function(tfn_list) {
+  n <- length(tfn_list)
+  l_prod <- prod(sapply(tfn_list, function(x) x$l))
+  m_prod <- prod(sapply(tfn_list, function(x) x$m))
+  u_prod <- prod(sapply(tfn_list, function(x) x$u))
+  create_tfn(l_prod^(1/n), m_prod^(1/n), u_prod^(1/n))
+}
+
+tfn_defuzzify_coa <- function(a) {
+  if (is.null(a) || any(is.na(c(a$l, a$m, a$u)))) return(NA)
+  ((a$u - a$l) + (a$m - a$l)) / 3 + a$l
+}
+
+calc_u_uncertainty <- function(tfn) {
+  if (is.null(tfn) || any(is.na(c(tfn$l, tfn$u)))) return(NA)
+  diff <- tfn$u - tfn$l
+  if (diff == 0) return(0)
+  -1 + ((1 + diff) / diff) * log(1 + diff)
+}
+
+cat("✓ TFN functions defined\n")
+```
+
+## Saaty Scale to TFN Conversion (FIX #4)
+
+```{r saaty_to_tfn}
+# =============================================================================
+# [FIX #4] Saaty Scale to TFN Conversion with Validation
+# Based on Figure 3 in Sitorus et al. (2019)
+# =============================================================================
+
+# Valid Saaty scale values
+SAATY_VALID_SET <- c(1, 2, 3, 4, 5, 6, 7, 8, 9, 
+                     1/2, 1/3, 1/4, 1/5, 1/6, 1/7, 1/8, 1/9)
+
+# Check if value is in valid Saaty set (with tolerance)
+is_valid_saaty <- function(value, tolerance = 0.01) {
+  if (is.na(value) || !is.finite(value) || value <= 0) return(FALSE)
+  any(abs(value - SAATY_VALID_SET) < tolerance)
+}
+
+# Snap to nearest valid Saaty value
+snap_to_saaty <- function(value, tolerance = 0.01) {
+  if (is.na(value) || !is.finite(value) || value <= 0) return(NA)
+  
+  # Check if already valid
+  if (is_valid_saaty(value, tolerance)) return(value)
+  
+  # Find nearest valid value
+  distances <- abs(value - SAATY_VALID_SET)
+  nearest_idx <- which.min(distances)
+  nearest_val <- SAATY_VALID_SET[nearest_idx]
+  
+  # Warn if snap distance is large
+  if (distances[nearest_idx] > 0.1) {
+    warning(sprintf("Value %.4f snapped to %.4f (distance: %.4f)", 
+                    value, nearest_val, distances[nearest_idx]))
+  }
+  
+  return(nearest_val)
+}
+
+# Saaty Integer Scale to TFN (with validation)
+saaty_to_tfn <- function(value, strict = FALSE) {
+  if (is.na(value) || !is.finite(value) || value <= 0) {
+    return(create_tfn(NA, NA, NA))
+  }
+  
+  # [FIX #4] Validate and optionally snap
+  if (!is_valid_saaty(value)) {
+    if (strict) {
+      warning(sprintf("Invalid Saaty value: %.4f (not in valid set)", value))
+      return(create_tfn(NA, NA, NA))
+    } else {
+      value <- snap_to_saaty(value)
+      if (is.na(value)) return(create_tfn(NA, NA, NA))
+    }
+  }
+  
+  # Handle reciprocal values (0 < value < 1)
+  is_reciprocal <- value < 1
+  if (is_reciprocal) value <- 1 / value
+  
+  # Saaty Scale (1-9) -> TFN Mapping (Figure 3)
+  tfn_map <- list(
+    "1" = create_tfn(1, 1, 1),
+    "2" = create_tfn(1, 2, 3),
+    "3" = create_tfn(2, 3, 4),
+    "4" = create_tfn(3, 4, 5),
+    "5" = create_tfn(4, 5, 6),
+    "6" = create_tfn(5, 6, 7),
+    "7" = create_tfn(6, 7, 8),
+    "8" = create_tfn(7, 8, 9),
+    "9" = create_tfn(8, 9, 9)
+  )
+  
+  key <- as.character(round(value))
+  result <- tfn_map[[key]]
+  
+  if (is.null(result)) {
+    return(create_tfn(NA, NA, NA))
+  }
+  
+  if (is_reciprocal) result <- tfn_reciprocal(result)
+  
+  return(result)
+}
+
+cat("✓ Saaty-TFN conversion with validation defined\n")
+```
+
+## Modified Beta-PERT Distribution (FIX #5)
+
+```{r beta_pert}
+# =============================================================================
+# [FIX #5] Modified Beta-PERT Distribution
+# Uses actual number of experts per pair, not global count
+# =============================================================================
+
+generate_pert_random <- function(min_val, mode_val, max_val, num_experts) {
+  if (is.na(min_val) || is.na(max_val) || is.na(mode_val)) return(NA)
+  if (num_experts < 1) return(mode_val)
+  if (min_val >= max_val) return(mode_val)
+  
+  # Modified PERT mean - Eq. (10)
+  mean_val <- (min_val + ((num_experts - 2) * mode_val) + max_val) / num_experts
+  
+  # Standard deviation - Eq. (13)
+  stdev <- (max_val - mean_val) / num_experts
+  
+  if (stdev == 0 || (max_val - min_val) == 0) return(mode_val)
+  
+  # Calculate alpha and beta - Eqs. (11)-(12)
+  ratio <- (mean_val - min_val) / (max_val - min_val)
+  variance_term <- ((mean_val - min_val) * (max_val - mean_val)) / (stdev^2) - 1
+  
+  if (variance_term <= 0) return(mode_val)
+  
+  alpha <- ratio * variance_term
+  beta <- alpha * ((max_val - mean_val) / (mean_val - min_val))
+  
+  if (is.na(alpha) || is.na(beta) || alpha <= 0 || beta <= 0) return(mode_val)
+  
+  random_beta <- rbeta(1, alpha, beta)
+  min_val + random_beta * (max_val - min_val)
+}
+
+get_mode <- function(v) {
+  v <- v[!is.na(v)]
+  if (length(v) == 0) return(NA)
+  tbl <- table(v)
+  as.numeric(names(tbl)[which.max(tbl)])
+}
+
+# [FIX #5] aggregate_expert_tfns now uses actual expert count for the pair
+aggregate_expert_tfns <- function(expert_tfns) {
+  # Filter out NULL and NA entries
+  valid_tfns <- expert_tfns[!sapply(expert_tfns, is.null)]
+  valid_tfns <- valid_tfns[!sapply(valid_tfns, function(x) any(is.na(c(x$l, x$m, x$u))))]
+  
+  if (length(valid_tfns) == 0) return(NULL)
+  
+  # [FIX #5] Use actual number of experts who responded to THIS pair
+  num_experts_actual <- length(valid_tfns)
+  
+  l_vals <- sapply(valid_tfns, function(x) x$l)
+  m_vals <- sapply(valid_tfns, function(x) x$m)
+  u_vals <- sapply(valid_tfns, function(x) x$u)
+  
+  mode_l <- get_mode(l_vals)
+  mode_m <- get_mode(m_vals)
+  mode_u <- get_mode(u_vals)
+  
+  # Use actual expert count for this pair
+  random_l <- generate_pert_random(min(l_vals), mode_l, max(l_vals), num_experts_actual)
+  random_m <- generate_pert_random(min(m_vals), mode_m, max(m_vals), num_experts_actual)
+  random_u <- generate_pert_random(min(u_vals), mode_u, max(u_vals), num_experts_actual)
+  
+  sorted <- sort(c(random_l, random_m, random_u))
+  create_tfn(sorted[1], sorted[2], sorted[3])
+}
+
+cat("✓ Modified Beta-PERT functions defined (with per-pair expert count)\n")
+```
+
+## Constrained FAHP Functions (FIX #6)
+
+```{r constrained_fahp}
+# =============================================================================
+# [FIX #2 & #6] Constrained Fuzzy AHP Functions
+# =============================================================================
+
+# FPCM Consistency Check - Eq. (18)
+calc_fpcm_consistency <- function(fpcm) {
+  n <- length(fpcm)
+  
+  crisp_matrix <- matrix(0, n, n)
+  for (i in 1:n) {
+    for (j in 1:n) {
+      tfn_val <- fpcm[[i]][[j]]
+      if (!is.null(tfn_val) && !any(is.na(c(tfn_val$l, tfn_val$m, tfn_val$u)))) {
+        crisp_matrix[i, j] <- tfn_defuzzify_coa(tfn_val)
+      } else {
+        crisp_matrix[i, j] <- 1
+      }
+    }
+  }
+  
+  if (any(is.na(crisp_matrix)) || any(!is.finite(crisp_matrix))) {
+    return(list(lambda_max = NA, CI = NA, RI = NA, CR = NA, valid = FALSE))
+  }
+  
+  eig <- eigen(crisp_matrix, symmetric = FALSE)
+  lambda_max <- max(Re(eig$values))
+  
+  CI <- (lambda_max - n) / (n - 1)
+  
+  RI_table <- c(0.00, 0.00, 0.58, 0.90, 1.12, 1.24, 1.32, 1.41, 1.45, 1.49,
+                1.51, 1.48, 1.56, 1.57, 1.59)
+  
+  RI <- if (n <= length(RI_table)) RI_table[n] else 1.98 * (n - 2) / n
+  CR <- if (RI == 0) 0 else CI / RI
+  
+  list(
+    lambda_max = lambda_max, 
+    CI = CI, 
+    RI = RI, 
+    CR = CR,
+    n = n,
+    valid = !is.na(CR) && is.finite(CR) && CR < 0.1
+  )
+}
+
+# [FIX #6] TRUE Constrained FAHP Weight Calculation
+# Improved NULL/NA handling
+calc_constrained_fuzzy_weights <- function(fpcm, max_comb = 1024) {
+  n <- length(fpcm)
+  
+  # Validate FPCM - check for missing values
+  for (i in 1:n) {
+    for (j in 1:n) {
+      if (is.null(fpcm[[i]][[j]])) {
+        fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+      } else if (any(is.na(c(fpcm[[i]][[j]]$l, fpcm[[i]][[j]]$m, fpcm[[i]][[j]]$u)))) {
+        fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+      }
+    }
+  }
+  
+  # Upper triangular indices (i < j)
+  upper_indices <- list()
+  idx <- 1
+  for (i in 1:(n-1)) {
+    for (j in (i+1):n) {
+      upper_indices[[idx]] <- c(i, j)
+      idx <- idx + 1
+    }
+  }
+  n_pairs <- length(upper_indices)
+  
+  n_combinations <- 2^n_pairs
+  
+  if (n_combinations > max_comb) {
+    sample_indices <- sample(1:n_combinations, max_comb)
+  } else {
+    sample_indices <- 1:n_combinations
+  }
+  
+  weight_bounds <- matrix(NA, nrow = n, ncol = 2)
+  colnames(weight_bounds) <- c("min", "max")
+  
+  for (crit_idx in 1:n) {
+    all_weights <- numeric(length(sample_indices))
+    
+    for (s_idx in seq_along(sample_indices)) {
+      comb_idx <- sample_indices[s_idx]
+      pcm_current <- matrix(1, n, n)
+      
+      for (p in 1:n_pairs) {
+        i <- upper_indices[[p]][1]
+        j <- upper_indices[[p]][2]
+        
+        use_lower <- bitwAnd(bitwShiftR(comb_idx - 1, p - 1), 1) == 0
+        
+        tfn_val <- fpcm[[i]][[j]]
+        val <- if (use_lower) tfn_val$l else tfn_val$u
+        
+        pcm_current[i, j] <- val
+        pcm_current[j, i] <- 1 / val
+      }
+      
+      geo_means <- numeric(n)
+      for (k in 1:n) {
+        geo_means[k] <- prod(pcm_current[k, ])^(1/n)
+      }
+      
+      all_weights[s_idx] <- geo_means[crit_idx] / sum(geo_means)
+    }
+    
+    weight_bounds[crit_idx, "min"] <- min(all_weights, na.rm = TRUE)
+    weight_bounds[crit_idx, "max"] <- max(all_weights, na.rm = TRUE)
+  }
+  
+  # Middle value calculation (Eq. 26)
+  weight_m <- numeric(n)
+  for (i in 1:n) {
+    m_prod <- 1
+    for (j in 1:n) {
+      m_prod <- m_prod * fpcm[[i]][[j]]$m
+    }
+    weight_m[i] <- m_prod^(1/n)
+  }
+  weight_m <- weight_m / sum(weight_m)
+  
+  result <- list()
+  for (i in 1:n) {
+    result[[i]] <- create_tfn(
+      weight_bounds[i, "min"],
+      weight_m[i],
+      weight_bounds[i, "max"]
+    )
+  }
+  
+  return(result)
+}
+
+# Fuzzy multiplication for global priority - Eqs. (28)-(30)
+calc_fuzzy_global_weights <- function(parent_tfn, local_tfn) {
+  if (is.null(parent_tfn) || is.null(local_tfn)) return(NULL)
+  create_tfn(
+    parent_tfn$l * local_tfn$l,
+    parent_tfn$m * local_tfn$m,
+    parent_tfn$u * local_tfn$u
+  )
+}
+
+cat("✓ Constrained FAHP functions defined\n")
+```
+
+## Convergence Diagnostics
+
+```{r convergence_functions}
+# =============================================================================
+# Convergence Diagnostics
+# =============================================================================
+
+check_convergence <- function(weights_matrix, window_size = 500, 
+                              threshold = 0.001, plot = TRUE) {
+  n_iter <- nrow(weights_matrix)
+  n_criteria <- ncol(weights_matrix)
+  criteria_names <- colnames(weights_matrix)
+  
+  if (n_iter < window_size * 2) {
+    return(list(converged = NA, message = "Not enough iterations"))
+  }
+  
+  check_points <- seq(window_size, n_iter, by = window_size)
+  running_means <- matrix(NA, length(check_points), n_criteria)
+  colnames(running_means) <- criteria_names
+  
+  for (i in seq_along(check_points)) {
+    running_means[i, ] <- colMeans(weights_matrix[1:check_points[i], , drop = FALSE], na.rm = TRUE)
+  }
+  
+  if (length(check_points) >= 5) {
+    last_5 <- running_means[(length(check_points)-4):length(check_points), , drop = FALSE]
+    max_variation <- apply(last_5, 2, function(x) max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+    converged <- all(max_variation < threshold)
+  } else {
+    converged <- FALSE
+    max_variation <- rep(NA, n_criteria)
+  }
+  
+  result <- list(
+    converged = converged,
+    max_variation = max_variation,
+    threshold = threshold,
+    check_points = check_points,
+    running_means = running_means,
+    final_means = running_means[nrow(running_means), ]
+  )
+  
+  if (plot && length(check_points) > 1) {
+    plot_data <- as.data.frame(running_means) %>%
+      mutate(Iteration = check_points) %>%
+      pivot_longer(-Iteration, names_to = "Criterion", values_to = "Mean")
+    
+    p <- ggplot(plot_data, aes(x = Iteration, y = Mean, color = Criterion)) +
+      geom_line(linewidth = 1) +
+      geom_point(size = 1.5) +
+      labs(
+        title = "Monte Carlo Convergence Diagnostics",
+        subtitle = sprintf("Converged: %s (threshold = %.4f)", 
+                          ifelse(converged, "YES", "NO"), threshold),
+        x = "Number of Iterations",
+        y = "Cumulative Mean Weight"
+      ) +
+      theme_minimal(base_size = 12) +
+      theme(plot.title = element_text(face = "bold", hjust = 0.5))
+    
+    result$plot <- p
+  }
+  
+  return(result)
+}
+
+cat("✓ Convergence diagnostics function defined\n")
+```
+
+# Data Loading and Preprocessing
+
+## Expected Data Format
+
+**IMPORTANT [FIX #1]**: Your data file must include a `Parent` column for lower-level factors to explicitly specify which upper-level factor they belong to.
+
+```
+Level,Parent,Factor1,Factor2,p001,p002,p003,...
+upper,,Perceived Investment Return,System Security Quality,6,7,7
+upper,,Perceived Investment Return,Perceived Ease of Use,7,7,7
+lower,Perceived Investment Return,Transparency of Fund Allocation,Service / Product Quality,0.25,5,4
+lower,Perceived Investment Return,Transparency of Fund Allocation,Perceived Transaction Cost Efficiency,0.5,5,0.166666667
+lower,System Security Quality,Blockchain Security Quality,Asset Mirroring Capability,5,5,1
+...
+```
+
+```{r data_loading}
+# =============================================================================
+# Data Loading and Preprocessing
+# =============================================================================
+
+raw_df <- read_csv(params$data_file, show_col_types = FALSE)
+df0 <- clean_names(raw_df)
+
+# Identify expert columns
+resp_cols <- names(df0)[grepl("^p\\d+", names(df0))]
+
+if (length(resp_cols) == 0) {
+  stop("Could not find expert response columns (p001, p002, etc.)")
+}
+
+n_experts_total <- length(resp_cols)
+cat(sprintf("✓ Data loaded: %d experts identified\n", n_experts_total))
+
+# [FIX #3] Apply explicit expert exclusion
+if (length(params$exclude_experts) > 0) {
+  excluded_found <- params$exclude_experts[params$exclude_experts %in% resp_cols]
+  resp_cols <- setdiff(resp_cols, params$exclude_experts)
+  cat(sprintf("✓ Excluded experts: %s\n", paste(excluded_found, collapse = ", ")))
+  cat(sprintf("✓ Remaining experts: %d\n", length(resp_cols)))
+}
+
+# Check for Parent column
+has_parent_col <- "parent" %in% names(df0)
+
+if (!has_parent_col) {
+  warning("
+  ╔══════════════════════════════════════════════════════════════════╗
+  ║ WARNING: No 'Parent' column found in data!                       ║
+  ║ Lower-level factors will be grouped by connected components.     ║
+  ║ This may cause incorrect mapping if data order changes.          ║
+  ║                                                                  ║
+  ║ RECOMMENDED: Add a 'Parent' column to explicitly specify         ║
+  ║ which upper factor each lower-level comparison belongs to.       ║
+  ╚══════════════════════════════════════════════════════════════════╝
+  ")
+}
+
+# Extract pairs
+upper_pairs <- df0 %>% filter(level == "upper")
+lower_pairs <- df0 %>% filter(level == "lower")
+
+
+upper_criteria <- c(
+  "Perceived Investment Return",
+  "System Security Quality", 
+  "Perceived Ease of Use",
+  "Regulatory Supportiveness"
+)
+
+n_upper <- length(upper_criteria)
+cat(sprintf("\n✓ Upper level factors (%d): %s\n", n_upper, paste(upper_criteria, collapse = ", ")))
+```
+
+## Hierarchy Structure Detection (FIX #1)
+
+```{r hierarchy_detection}
+# =============================================================================
+# [FIX #1] Hierarchy Structure - Explicit Parent Mapping (Preferred)
+# =============================================================================
+
+if (has_parent_col) {
+  # Use explicit Parent column
+  cat("\n=== Using Explicit Parent Mapping ===\n")
+  
+  lower_mapping <- list()
+  
+  for (parent in upper_criteria) {
+    parent_lower <- lower_pairs %>% filter(parent == !!parent)
+    
+    if (nrow(parent_lower) > 0) {
+      sub_factors <- unique(c(parent_lower$factor1, parent_lower$factor2))
+      lower_mapping[[parent]] <- sub_factors
+      cat(sprintf("%s (%d sub-factors):\n  - %s\n", 
+                  parent, length(sub_factors), paste(sub_factors, collapse = "\n  - ")))
+    }
+  }
+  
+  hierarchy_structure <- list(
+    upper_factors = upper_criteria,
+    lower_mapping = lower_mapping,
+    mapping_method = "explicit_parent"
+  )
+  
+} else {
+  # Fallback: Auto-detect by connected components (NOT RECOMMENDED)
+  cat("\n=== Using Auto-Detection (Not Recommended) ===\n")
+  
+  detect_lower_groups <- function(lower_pairs) {
+    all_factors <- unique(c(lower_pairs$factor1, lower_pairs$factor2))
+    
+    adj_list <- list()
+    for (f in all_factors) adj_list[[f]] <- character(0)
+    
+    for (i in 1:nrow(lower_pairs)) {
+      f1 <- lower_pairs$factor1[i]
+      f2 <- lower_pairs$factor2[i]
+      adj_list[[f1]] <- c(adj_list[[f1]], f2)
+      adj_list[[f2]] <- c(adj_list[[f2]], f1)
+    }
+    
+    visited <- setNames(rep(FALSE, length(all_factors)), all_factors)
+    groups <- list()
+    
+    bfs <- function(start) {
+      queue <- start
+      component <- character(0)
+      while (length(queue) > 0) {
+        current <- queue[1]
+        queue <- queue[-1]
+        if (!visited[current]) {
+          visited[current] <<- TRUE
+          component <- c(component, current)
+          for (n in adj_list[[current]]) {
+            if (!visited[n]) queue <- c(queue, n)
+          }
+        }
+      }
+      return(component)
+    }
+    
+    for (f in all_factors) {
+      if (!visited[f]) groups[[length(groups) + 1]] <- bfs(f)
+    }
+    
+    return(groups)
+  }
+  
+  lower_groups <- detect_lower_groups(lower_pairs)
+  
+  # WARNING: This mapping is arbitrary and may be incorrect!
+  lower_mapping <- setNames(lower_groups, upper_criteria[1:min(length(lower_groups), n_upper)])
+  
+  hierarchy_structure <- list(
+    upper_factors = upper_criteria,
+    lower_mapping = lower_mapping,
+    mapping_method = "auto_detect_WARNING"
+  )
+  
+  for (parent in names(lower_mapping)) {
+    cat(sprintf("%s (AUTO-MAPPED):\n  - %s\n", 
+                parent, paste(lower_mapping[[parent]], collapse = "\n  - ")))
+  }
+}
+
+cat(sprintf("\n✓ Hierarchy mapping method: %s\n", hierarchy_structure$mapping_method))
+```
+
+## Individual Expert CR Check
+
+```{r expert_cr_check}
+# =============================================================================
+# Individual Expert CR Check (Upper Level)
+# =============================================================================
+test_col <- resp_cols[1]
+cat("Testing expert:", test_col, "\n")
+pcm_test <- matrix(1, n_upper, n_upper)
+rownames(pcm_test) <- colnames(pcm_test) <- upper_criteria
+
+for (row_idx in 1:nrow(upper_pairs)) {
+  f1 <- upper_pairs$factor1[row_idx]
+  f2 <- upper_pairs$factor2[row_idx]
+  val <- as.numeric(upper_pairs[[test_col]][row_idx])
+  i <- which(upper_criteria == f1)
+  j <- which(upper_criteria == f2)
+  pcm_test[i, j] <- val
+  pcm_test[j, i] <- 1/val
+}
+print(round(pcm_test, 3))
+
+cat("\n=== Individual Expert CR Check (Upper Level) ===\n")
+
+expert_crs_upper <- sapply(resp_cols, function(col) {
+  pcm <- matrix(1, nrow = n_upper, ncol = n_upper)
+  
+  for (row_idx in 1:nrow(upper_pairs)) {
+    f1 <- upper_pairs$factor1[row_idx]
+    f2 <- upper_pairs$factor2[row_idx]
+    val <- as.numeric(upper_pairs[[col]][row_idx])
+    
+    if (is.na(val) || !is.finite(val) || val <= 0) next
+    
+    i <- which(upper_criteria == f1)
+    j <- which(upper_criteria == f2)
+    
+    # 이 부분이 빠졌음
+    if (length(i) == 0 || length(j) == 0) next
+    
+    pcm[i, j] <- val
+    pcm[j, i] <- 1 / val
+  }
+  
+  # λmax 계산
+  eig <- eigen(pcm)
+  lambda_max <- Re(eig$values[1])  # 첫 번째(최대) 고유값
+  
+  CI <- (lambda_max - n_upper) / (n_upper - 1)
+  RI <- c(0, 0, 0.58, 0.90, 1.12, 1.24, 1.32, 1.41, 1.45, 1.49)[n_upper]
+  CR <- if (RI == 0) 0 else CI / RI
+  
+  return(CR)
+})
+
+cat("CR Distribution:\n")
+print(summary(expert_crs_upper))
+cat(sprintf("\nExperts with CR <= 0.1", 
+            params$cr_threshold,
+            sum(expert_crs_upper <= params$cr_threshold, na.rm = TRUE), 
+            length(expert_crs_upper)))
+
+# Filter valid experts
+valid_expert_mask_upper <- !is.na(expert_crs_upper) & expert_crs_upper <= params$cr_threshold
+valid_resp_cols_upper <- resp_cols[valid_expert_mask_upper]
+n_experts <- length(valid_resp_cols_upper)
+
+cat(sprintf("\n✓ Valid experts for upper level analysis: %d\n", n_experts))
+
+if (n_experts < 3) {
+  stop("Insufficient valid experts (need at least 3)")
+}
+```
+
+# IC-FSAHP Analysis
+
+## Upper Level Monte Carlo Simulation (FIX #2)
+
+```{r upper_icfsahp, cache=TRUE}
+# =============================================================================
+# [FIX #2] Upper Level IC-FSAHP with Proper CR Gate
+# =============================================================================
+
+cat("\n=== Upper Level IC-FSAHP Analysis ===\n")
+
+# Convert expert judgments to TFNs
+expert_upper_tfns <- list()
+for (exp_name in valid_resp_cols_upper) {
+  expert_upper_tfns[[exp_name]] <- list()
+  
+  for (i in seq_len(nrow(upper_pairs))) {
+    f1 <- upper_pairs$factor1[i]
+    f2 <- upper_pairs$factor2[i]
+    value <- as.numeric(upper_pairs[[exp_name]][i])
+    
+    if (!is.na(value) && is.finite(value) && value > 0) {
+      idx1 <- which(upper_criteria == f1)
+      idx2 <- which(upper_criteria == f2)
+      
+      if (length(idx1) > 0 && length(idx2) > 0) {
+        pair_key <- paste(min(idx1, idx2), max(idx1, idx2), sep = "_")
+        tfn_val <- saaty_to_tfn(value)
+        
+        if (idx1 > idx2) tfn_val <- tfn_reciprocal(tfn_val)
+        expert_upper_tfns[[exp_name]][[pair_key]] <- tfn_val
+      }
+    }
+  }
+}
+
+# Initialize results
+icfsahp_upper <- list(
+  criteria_weights = matrix(NA, params$n_iterations, n_upper),
+  fuzzy_weights = vector("list", params$n_iterations),
+  cr_values = rep(NA, params$n_iterations),
+  u_uncertainty = matrix(NA, params$n_iterations, n_upper),
+  valid = rep(FALSE, params$n_iterations)
+)
+colnames(icfsahp_upper$criteria_weights) <- upper_criteria
+colnames(icfsahp_upper$u_uncertainty) <- upper_criteria
+
+# Monte Carlo Simulation
+pb <- progress_bar$new(
+  format = " Upper Level IC-FSAHP [:bar] :percent eta: :eta",
+  total = params$n_iterations, clear = FALSE, width = 60
+)
+
+set.seed(42)
+
+for (iter in 1:params$n_iterations) {
+  pb$tick()
+  
+  tryCatch({
+    # Step 1: Aggregate expert TFNs using Modified Beta-PERT
+    aggregated_tfns <- list()
+    for (i in 1:(n_upper - 1)) {
+      for (j in (i + 1):n_upper) {
+        pair_key <- paste(i, j, sep = "_")
+        exp_tfns <- lapply(expert_upper_tfns, function(x) x[[pair_key]])
+        exp_tfns <- exp_tfns[!sapply(exp_tfns, is.null)]
+        
+        if (length(exp_tfns) > 0) {
+          # [FIX #5] Uses actual expert count per pair
+          aggregated_tfns[[pair_key]] <- aggregate_expert_tfns(exp_tfns)
+        }
+      }
+    }
+    
+    # Step 2: Construct FPCM
+    fpcm <- list()
+    for (i in 1:n_upper) {
+      fpcm[[i]] <- list()
+      for (j in 1:n_upper) {
+        if (i == j) {
+          fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+        } else if (i < j) {
+          pair_key <- paste(i, j, sep = "_")
+          fpcm[[i]][[j]] <- aggregated_tfns[[pair_key]]
+          if (is.null(fpcm[[i]][[j]])) fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+        } else {
+          fpcm[[i]][[j]] <- tfn_reciprocal(fpcm[[j]][[i]])
+        }
+      }
+    }
+    
+    # Step 3: Consistency Check
+    consistency <- calc_fpcm_consistency(fpcm)
+    icfsahp_upper$cr_values[iter] <- consistency$CR
+    
+    # [FIX #2] CR GATE - Skip iteration if CR fails
+    if (is.na(consistency$CR) || !is.finite(consistency$CR) || 
+        consistency$CR > params$cr_threshold) {
+      icfsahp_upper$valid[iter] <- FALSE
+      next  # Skip to next iteration
+    }
+    
+    # Step 4: Calculate Fuzzy Weights (only if CR passed)
+    fuzzy_weights <- calc_constrained_fuzzy_weights(fpcm, params$max_combinations)
+    icfsahp_upper$fuzzy_weights[[iter]] <- fuzzy_weights
+    
+    # Step 5: Defuzzify and Normalize
+    crisp_weights <- sapply(fuzzy_weights, tfn_defuzzify_coa)
+    crisp_weights <- crisp_weights / sum(crisp_weights)
+    icfsahp_upper$criteria_weights[iter, ] <- crisp_weights
+    
+    # Step 6: Calculate U-uncertainty
+    for (c_idx in 1:n_upper) {
+      icfsahp_upper$u_uncertainty[iter, c_idx] <- calc_u_uncertainty(fuzzy_weights[[c_idx]])
+    }
+    
+    # Mark as valid
+    icfsahp_upper$valid[iter] <- TRUE
+    
+  }, error = function(e) {
+    icfsahp_upper$valid[iter] <<- FALSE
+  })
+}
+
+valid_idx <- icfsahp_upper$valid
+n_valid_upper <- sum(valid_idx)
+
+cat(sprintf("\n✓ Valid simulations (CR <= %.2f): %d / %d (%.1f%%)\n", 
+            params$cr_threshold, n_valid_upper, params$n_iterations, 
+            100 * n_valid_upper / params$n_iterations))
+```
+
+## Lower Level IC-FSAHP (FIX #2)
+
+```{r lower_icfsahp, cache=TRUE}
+# =============================================================================
+# [FIX #2] Lower Level IC-FSAHP with Proper CR Gate
+# =============================================================================
+
+cat("\n=== Lower Level IC-FSAHP Analysis ===\n")
+
+icfsahp_lower <- list()
+
+for (parent in names(hierarchy_structure$lower_mapping)) {
+  sub_criteria <- hierarchy_structure$lower_mapping[[parent]]
+  n_sub <- length(sub_criteria)
+  
+  cat(sprintf("\nProcessing: %s (%d sub-criteria)\n", parent, n_sub))
+  
+  if (n_sub < 2) {
+    cat("  Skipping: Less than 2 sub-criteria\n")
+    next
+  }
+  
+  # Get relevant pairs
+  if (has_parent_col) {
+    sub_pairs <- lower_pairs %>% filter(parent == !!parent)
+  } else {
+    sub_pairs <- lower_pairs %>%
+      filter(factor1 %in% sub_criteria, factor2 %in% sub_criteria)
+  }
+  
+  if (nrow(sub_pairs) == 0) {
+    cat("  Warning: No pairwise comparisons found\n")
+    next
+  }
+  
+  # Individual expert CR check
+  expert_crs_lower <- sapply(resp_cols, function(col) {
+    pcm <- matrix(1, nrow = n_sub, ncol = n_sub)
+    for (row_idx in 1:nrow(sub_pairs)) {
+      f1 <- sub_pairs$factor1[row_idx]
+      f2 <- sub_pairs$factor2[row_idx]
+      val <- as.numeric(sub_pairs[[col]][row_idx])
+      if (is.na(val) || !is.finite(val) || val <= 0) return(NA)
+      i <- which(sub_criteria == f1)
+      j <- which(sub_criteria == f2)
+      if (length(i) > 0 && length(j) > 0) {
+        pcm[i, j] <- val
+        pcm[j, i] <- 1 / val
+      }
+    }
+    eig <- eigen(pcm)
+    lambda_max <- max(Re(eig$values))
+    CI <- (lambda_max - n_sub) / (n_sub - 1)
+    RI <- c(0, 0, 0.58, 0.90, 1.12, 1.24, 1.32, 1.41, 1.45, 1.49)[min(n_sub, 10)]
+    CR <- if (RI == 0) 0 else CI / RI
+    return(CR)
+  })
+  
+  valid_expert_mask_lower <- !is.na(expert_crs_lower) & expert_crs_lower <= params$cr_threshold
+  valid_resp_cols_lower <- resp_cols[valid_expert_mask_lower]
+  n_valid_experts_lower <- length(valid_resp_cols_lower)
+  
+  cat(sprintf("  Valid experts (CR <= %.2f): %d / %d\n", 
+              params$cr_threshold, n_valid_experts_lower, length(resp_cols)))
+  
+  if (n_valid_experts_lower < 2) {
+    cat("  Warning: Insufficient valid experts\n")
+    next
+  }
+  
+  # Convert to TFNs
+  expert_lower_tfns <- list()
+  for (exp_name in valid_resp_cols_lower) {
+    expert_lower_tfns[[exp_name]] <- list()
+    
+    for (i in seq_len(nrow(sub_pairs))) {
+      f1 <- sub_pairs$factor1[i]
+      f2 <- sub_pairs$factor2[i]
+      value <- as.numeric(sub_pairs[[exp_name]][i])
+      
+      if (!is.na(value) && is.finite(value) && value > 0) {
+        idx1 <- which(sub_criteria == f1)
+        idx2 <- which(sub_criteria == f2)
+        
+        if (length(idx1) > 0 && length(idx2) > 0) {
+          pair_key <- paste(min(idx1, idx2), max(idx1, idx2), sep = "_")
+          tfn_val <- saaty_to_tfn(value)
+          
+          if (idx1 > idx2) tfn_val <- tfn_reciprocal(tfn_val)
+          expert_lower_tfns[[exp_name]][[pair_key]] <- tfn_val
+        }
+      }
+    }
+  }
+  
+  # Monte Carlo
+  result <- list(
+    local_weights = matrix(NA, params$n_iterations, n_sub),
+    fuzzy_weights = vector("list", params$n_iterations),
+    cr_values = rep(NA, params$n_iterations),
+    u_uncertainty = matrix(NA, params$n_iterations, n_sub),
+    valid = rep(FALSE, params$n_iterations)
+  )
+  colnames(result$local_weights) <- sub_criteria
+  colnames(result$u_uncertainty) <- sub_criteria
+  
+  for (iter in 1:params$n_iterations) {
+    tryCatch({
+      # Aggregate
+      aggregated_tfns <- list()
+      for (i in 1:(n_sub - 1)) {
+        for (j in (i + 1):n_sub) {
+          pair_key <- paste(i, j, sep = "_")
+          exp_tfns <- lapply(expert_lower_tfns, function(x) x[[pair_key]])
+          exp_tfns <- exp_tfns[!sapply(exp_tfns, is.null)]
+          
+          if (length(exp_tfns) > 0) {
+            aggregated_tfns[[pair_key]] <- aggregate_expert_tfns(exp_tfns)
+          }
+        }
+      }
+      
+      # Construct FPCM
+      fpcm <- list()
+      for (i in 1:n_sub) {
+        fpcm[[i]] <- list()
+        for (j in 1:n_sub) {
+          if (i == j) {
+            fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+          } else if (i < j) {
+            pair_key <- paste(i, j, sep = "_")
+            fpcm[[i]][[j]] <- aggregated_tfns[[pair_key]]
+            if (is.null(fpcm[[i]][[j]])) fpcm[[i]][[j]] <- create_tfn(1, 1, 1)
+          } else {
+            fpcm[[i]][[j]] <- tfn_reciprocal(fpcm[[j]][[i]])
+          }
+        }
+      }
+      
+      # CR check
+      consistency <- calc_fpcm_consistency(fpcm)
+      result$cr_values[iter] <- consistency$CR
+      
+      # [FIX #2] CR GATE
+      if (is.na(consistency$CR) || !is.finite(consistency$CR) || 
+          consistency$CR > params$cr_threshold) {
+        result$valid[iter] <- FALSE
+        next
+      }
+      
+      # Calculate weights
+      fuzzy_weights <- calc_constrained_fuzzy_weights(fpcm, params$max_combinations)
+      result$fuzzy_weights[[iter]] <- fuzzy_weights
+      
+      crisp_weights <- sapply(fuzzy_weights, tfn_defuzzify_coa)
+      crisp_weights <- crisp_weights / sum(crisp_weights)
+      result$local_weights[iter, ] <- crisp_weights
+      
+      for (c_idx in 1:n_sub) {
+        result$u_uncertainty[iter, c_idx] <- calc_u_uncertainty(fuzzy_weights[[c_idx]])
+      }
+      
+      result$valid[iter] <- TRUE
+      
+    }, error = function(e) {
+      result$valid[iter] <- FALSE
+    })
+  }
+  
+  icfsahp_lower[[parent]] <- result
+  
+  n_valid_lower <- sum(result$valid)
+  cat(sprintf("  Valid simulations: %d (%.1f%%)\n", 
+              n_valid_lower, 100 * n_valid_lower / params$n_iterations))
+}
+
+cat("\n✓ Lower level IC-FSAHP analysis complete\n")
+```
+
+# Results Analysis
+
+## Upper Level Results
+
+```{r upper_results}
+# =============================================================================
+# Upper Level Results Summary
+# =============================================================================
+
+valid_upper_weights <- icfsahp_upper$criteria_weights[valid_idx, , drop = FALSE]
+
+upper_summary_icfsahp <- as.data.frame(valid_upper_weights) %>%
+  pivot_longer(everything(), names_to = "Criterion", values_to = "Weight") %>%
+  group_by(Criterion) %>%
+  summarise(
+    N = n(),
+    Mean = mean(Weight, na.rm = TRUE),
+    SD = sd(Weight, na.rm = TRUE),
+    Median = median(Weight, na.rm = TRUE),
+    Q05 = quantile(Weight, 0.05, na.rm = TRUE),
+    Q95 = quantile(Weight, 0.95, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(Mean)) %>%
+  mutate(Rank = row_number(), Pct = round(Mean * 100, 2))
+
+cat("\n=== IC-FSAHP Upper Level Weights ===\n")
+kable(upper_summary_icfsahp, digits = 4, 
+      caption = "Upper Level Criteria Weights Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"))
+```
+
+## Global Weights Calculation (FIX #7 - Bootstrap)
+
+```{r global_weights}
+# =============================================================================
+# [FIX #7] Global Weights Calculation - Bootstrap Method
+# =============================================================================
+
+cat("\n=== Global Weights Calculation ===\n")
+cat(sprintf("Method: %s\n", params$global_weight_method))
+
+global_weights_list <- list()
+
+for (parent in names(icfsahp_lower)) {
+  parent_idx <- which(upper_criteria == parent)
+  
+  if (length(parent_idx) == 0) next
+  
+  lower_result <- icfsahp_lower[[parent]]
+  valid_lower <- lower_result$valid
+  
+  valid_upper_indices <- which(valid_idx)
+  valid_lower_indices <- which(valid_lower)
+  
+  n_valid_upper_iter <- length(valid_upper_indices)
+  n_valid_lower_iter <- length(valid_lower_indices)
+  
+  if (n_valid_upper_iter == 0 || n_valid_lower_iter == 0) next
+  
+  # Number of global weight samples to generate
+  n_global_samples <- min(params$n_iterations, n_valid_upper_iter, n_valid_lower_iter)
+  
+  for (sub_crit in colnames(lower_result$local_weights)) {
+    sub_idx <- which(colnames(lower_result$local_weights) == sub_crit)
+    
+    global_l <- numeric(n_global_samples)
+    global_m <- numeric(n_global_samples)
+    global_u <- numeric(n_global_samples)
+    global_crisp <- numeric(n_global_samples)
+    local_crisp <- numeric(n_global_samples)
+    parent_crisp <- numeric(n_global_samples)
+    
+    for (iter in 1:n_global_samples) {
+      
+      if (params$global_weight_method == "bootstrap") {
+        # [FIX #7] Bootstrap: Independent sampling with replacement
+        upper_sample_idx <- sample(valid_upper_indices, 1)
+        lower_sample_idx <- sample(valid_lower_indices, 1)
+      } else {
+        # Sequential matching (original method)
+        upper_sample_idx <- valid_upper_indices[min(iter, n_valid_upper_iter)]
+        lower_sample_idx <- valid_lower_indices[min(iter, n_valid_lower_iter)]
+      }
+      
+      parent_fuzzy <- icfsahp_upper$fuzzy_weights[[upper_sample_idx]][[parent_idx]]
+      local_fuzzy <- lower_result$fuzzy_weights[[lower_sample_idx]][[sub_idx]]
+      
+      if (!is.null(parent_fuzzy) && !is.null(local_fuzzy)) {
+        global_fuzzy <- calc_fuzzy_global_weights(parent_fuzzy, local_fuzzy)
+        
+        if (!is.null(global_fuzzy)) {
+          global_l[iter] <- global_fuzzy$l
+          global_m[iter] <- global_fuzzy$m
+          global_u[iter] <- global_fuzzy$u
+          global_crisp[iter] <- tfn_defuzzify_coa(global_fuzzy)
+        }
+        
+        local_crisp[iter] <- tfn_defuzzify_coa(local_fuzzy)
+        parent_crisp[iter] <- tfn_defuzzify_coa(parent_fuzzy)
+      }
+    }
+    
+    global_weights_list[[sub_crit]] <- data.frame(
+      Criterion = sub_crit,
+      Parent = parent,
+      Global_Weight = global_crisp,
+      Global_L = global_l,
+      Global_M = global_m,
+      Global_U = global_u,
+      Local_Weight = local_crisp,
+      Parent_Weight = parent_crisp
+    )
+  }
+}
+
+global_weights_df <- bind_rows(global_weights_list)
+
+# Summary
+lower_summary_icfsahp <- global_weights_df %>%
+  filter(!is.na(Global_Weight) & Global_Weight > 0) %>%
+  group_by(Parent, Criterion) %>%
+  summarise(
+    N = n(),
+    Mean_Local = mean(Local_Weight, na.rm = TRUE),
+    SD_Local = sd(Local_Weight, na.rm = TRUE),
+    Mean_Global = mean(Global_Weight, na.rm = TRUE),
+    SD_Global = sd(Global_Weight, na.rm = TRUE),
+    Q05_Global = quantile(Global_Weight, 0.05, na.rm = TRUE),
+    Q95_Global = quantile(Global_Weight, 0.95, na.rm = TRUE),
+    Mean_Global_L = mean(Global_L, na.rm = TRUE),
+    Mean_Global_U = mean(Global_U, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(Mean_Global)) %>%
+  mutate(Rank = row_number(), Pct_Global = round(Mean_Global * 100, 2))
+
+cat("\n=== IC-FSAHP Lower Level Global Weights ===\n")
+kable(lower_summary_icfsahp, digits = 4,
+      caption = "Lower Level Global Weights Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"))
+```
+
+## Convergence Diagnostics
+
+```{r convergence_check, fig.width=12, fig.height=6}
+# =============================================================================
+# Convergence Diagnostics
+# =============================================================================
+
+cat("\n=== Convergence Diagnostics ===\n")
+
+if (sum(valid_idx) > 1000) {
+  convergence_result <- check_convergence(
+    valid_upper_weights, 
+    window_size = max(100, sum(valid_idx) / 20),
+    threshold = 0.001,
+    plot = TRUE
+  )
+  
+  if (!is.null(convergence_result$plot)) {
+    print(convergence_result$plot)
+    ggsave(file.path(output_paths$figures, "convergence_diagnostics.png"),
+           convergence_result$plot, width = 12, height = 6, dpi = 150)
+  }
+  
+  cat(sprintf("Convergence status: %s\n", 
+              ifelse(convergence_result$converged, "CONVERGED", "NOT CONVERGED")))
+} else {
+  cat("Insufficient valid iterations for convergence check\n")
+  convergence_result <- list(converged = NA)
+}
+```
+
+# Visualizations
+
+```{r visualizations, fig.width=12, fig.height=10}
+# =============================================================================
+# Visualizations
+# =============================================================================
+
+# Upper Level Violin Plot
+upper_weights_long <- as.data.frame(valid_upper_weights) %>%
+  mutate(iteration = row_number()) %>%
+  pivot_longer(cols = -iteration, names_to = "Criterion", values_to = "Weight")
+
+criterion_order <- upper_summary_icfsahp %>%
+  arrange(desc(Mean)) %>%
+  pull(Criterion)
+
+upper_weights_long$Criterion <- factor(upper_weights_long$Criterion, levels = criterion_order)
+
+p_violin_upper <- ggplot(upper_weights_long, 
+                         aes(x = Criterion, y = Weight, fill = Criterion)) +
+  geom_violin(alpha = 0.8, trim = FALSE, color = "white") +
+  geom_boxplot(width = 0.15, fill = "white", alpha = 0.9, outlier.size = 1) +
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 4, color = "#E74C3C") +
+  scale_fill_manual(values = color_upper) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  coord_flip() +
+  labs(
+    title = "IC-FSAHP Upper Level Criteria Weight Distribution",
+    subtitle = sprintf("Valid iterations: %d | Red diamond: Mean", sum(valid_idx)),
+    x = NULL, y = "Weight"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5)
+  )
+
+print(p_violin_upper)
+ggsave(file.path(output_paths$figures, "icfsahp_upper_violin.png"), p_violin_upper,
+       width = 10, height = 7, dpi = 150)
+
+# Lower Level Bar Chart
+lower_summary_valid <- lower_summary_icfsahp %>%
+  filter(!is.na(Mean_Global) & N > 0)
+
+if (nrow(lower_summary_valid) > 0) {
+  lower_summary_valid$Criterion <- factor(
+    lower_summary_valid$Criterion,
+    levels = lower_summary_valid %>% arrange(Mean_Global) %>% pull(Criterion)
+  )
+  
+  p_lower_bar <- ggplot(lower_summary_valid, 
+                        aes(x = Criterion, y = Mean_Global, fill = Parent)) +
+    geom_col(alpha = 0.85, width = 0.7) +
+    geom_errorbar(
+      aes(ymin = Q05_Global, ymax = Q95_Global),
+      width = 0.25, linewidth = 0.7, color = "#2C3E50"
+    ) +
+    geom_text(
+      aes(label = sprintf("%.1f%%", Pct_Global)),
+      hjust = -0.2, size = 3.5, fontface = "bold"
+    ) +
+    scale_fill_manual(values = color_upper, name = "Upper Factor") +
+    coord_flip() +
+    scale_y_continuous(
+      labels = scales::percent_format(accuracy = 1),
+      expand = expansion(mult = c(0, 0.18))
+    ) +
+    labs(
+      title = "IC-FSAHP Lower Level Global Weight Ranking",
+      subtitle = "Error bars: 90% CI | Global Weight Method: Bootstrap",
+      x = NULL, y = "Global Weight"
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(face = "bold", size = 16, hjust = 0.5)
+    )
+  
+  print(p_lower_bar)
+  ggsave(file.path(output_paths$figures, "icfsahp_lower_bar.png"), 
+         p_lower_bar, width = 12, height = 10, dpi = 150)
+}
+
+# Upper Level Rank Probability
+rank_matrix <- t(apply(valid_upper_weights, 1, function(row) rank(-row)))
+colnames(rank_matrix) <- upper_criteria
+
+rank_summary <- as.data.frame(rank_matrix) %>%
+  pivot_longer(everything(), names_to = "Criterion", values_to = "Rank") %>%
+  count(Criterion, Rank) %>%
+  group_by(Criterion) %>%
+  mutate(Probability = n / sum(n) * 100) %>%
+  ungroup()
+
+rank_summary$Criterion <- factor(rank_summary$Criterion, levels = rev(criterion_order))
+
+p_rank <- ggplot(rank_summary, 
+                 aes(x = factor(Rank), y = Criterion, fill = Probability)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.1f%%", Probability)), 
+            color = "#2C3E50", size = 5, fontface = "bold") +
+  scale_fill_gradient2(
+    low = "#FFFFFF", mid = "#FFF3CD", high = "#E7B800",
+    midpoint = 25, name = "Probability (%)"
+  ) +
+  labs(
+    title = "IC-FSAHP Upper Level Rank Probability",
+    x = "Rank", y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    panel.grid = element_blank()
+  )
+
+print(p_rank)
+ggsave(file.path(output_paths$figures, "icfsahp_upper_rank_probability.png"), p_rank,
+       width = 12, height = 6, dpi = 150)
+
+rank_wide <- rank_summary %>%
+  select(Criterion, Rank, Probability) %>%
+  pivot_wider(names_from = Rank, values_from = Probability, names_prefix = "Rank_")
+```
+
+# Export Results
+
+```{r export_excel}
+# =============================================================================
+# Export All Results to Excel (Updated with U-Uncertainty)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Prepare Uncertainty Summaries
+# -----------------------------------------------------------------------------
+
+# (1) Upper Level Uncertainty Summary
+valid_u_upper <- icfsahp_upper$u_uncertainty[valid_idx, , drop = FALSE]
+
+u_upper_summary <- as.data.frame(valid_u_upper) %>%
+  pivot_longer(everything(), names_to = "Criterion", values_to = "U_Value") %>%
+  group_by(Criterion) %>%
+  summarise(
+    Mean_U = mean(U_Value, na.rm = TRUE),
+    SD_U = sd(U_Value, na.rm = TRUE),
+    Min_U = min(U_Value, na.rm = TRUE),
+    Max_U = max(U_Value, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(Mean_U))
+
+# (2) Lower Level Uncertainty Summary
+u_lower_list_summary <- list()
+
+for (parent in names(icfsahp_lower)) {
+  res <- icfsahp_lower[[parent]]
+  
+  # 유효한 iteration만 추출
+  if(length(res$valid) > 0 && sum(res$valid) > 0) {
+    valid_u_lower <- res$u_uncertainty[res$valid, , drop=FALSE]
+    
+    df_temp <- as.data.frame(valid_u_lower) %>%
+      pivot_longer(everything(), names_to = "Criterion", values_to = "U_Value") %>%
+      mutate(Parent = parent) %>%
+      group_by(Parent, Criterion) %>%
+      summarise(
+        Mean_U = mean(U_Value, na.rm = TRUE),
+        SD_U = sd(U_Value, na.rm = TRUE),
+        Min_U = min(U_Value, na.rm = TRUE),
+        Max_U = max(U_Value, na.rm = TRUE),
+        .groups = 'drop'
+      )
+    
+    u_lower_list_summary[[parent]] <- df_temp
+  }
+}
+
+u_lower_summary <- bind_rows(u_lower_list_summary) %>%
+  arrange(desc(Mean_U))
+
+# -----------------------------------------------------------------------------
+# 2. Write to Excel
+# -----------------------------------------------------------------------------
+
+output_file <- file.path(output_paths$tables, "IC_FSAHP_Complete_Results.xlsx")
+wb <- createWorkbook()
+
+headerStyle <- createStyle(
+  fontSize = 11, fontColour = "#FFFFFF", halign = "center",
+  fgFill = "#4472C4", border = "TopBottomLeftRight", textDecoration = "bold"
+)
+
+# Sheet 1: Methodology
+addWorksheet(wb, "Methodology")
+method_info <- data.frame(
+  Item = c(
+    "Method", "Reference", "DOI", "TFN Type",
+    "Expert Aggregation", "Weight Derivation", "Global Weight Method",
+    "Uncertainty Measure", "Simulation Method", "Number of Iterations",
+    "CR Threshold", "Max Combinations", "Seed",
+    "Total Experts", "Excluded Experts", "Valid Experts (Upper)",
+    "Valid Simulations (Upper)", "Hierarchy Mapping Method"
+  ),
+  Description = c(
+    "Integrated Constrained Fuzzy Stochastic AHP (IC-FSAHP)",
+    "Sitorus, Cilliers, & Brito-Parada (2019)",
+    "10.1016/j.eswa.2019.112822",
+    "Triangular Fuzzy Number (TFN)",
+    "Modified Beta-PERT Distribution (Eq. 10-16) with per-pair expert count",
+    "TRUE Constrained FAHP with min/max search (Eq. 25-27)",
+    params$global_weight_method,
+    "U-Uncertainty (Eq. 40)",
+    "Monte Carlo Simulation with CR Gate",
+    as.character(params$n_iterations),
+    as.character(params$cr_threshold),
+    as.character(params$max_combinations),
+    "42",
+    as.character(n_experts_total),
+    ifelse(length(params$exclude_experts) > 0, 
+           paste(params$exclude_experts, collapse = ", "), "None"),
+    as.character(n_experts),
+    as.character(sum(valid_idx)),
+    hierarchy_structure$mapping_method
+  )
+)
+writeData(wb, "Methodology", method_info)
+addStyle(wb, "Methodology", headerStyle, rows = 1, cols = 1:2, gridExpand = TRUE)
+setColWidths(wb, "Methodology", cols = 1:2, widths = c(30, 60))
+
+# Sheet 2: Upper Level Weights
+addWorksheet(wb, "Upper_Level_Weights")
+writeData(wb, "Upper_Level_Weights", upper_summary_icfsahp)
+addStyle(wb, "Upper_Level_Weights", headerStyle, rows = 1, 
+         cols = 1:ncol(upper_summary_icfsahp), gridExpand = TRUE)
+
+# Sheet 3: Lower Level Global Weights
+addWorksheet(wb, "Lower_Level_Global")
+writeData(wb, "Lower_Level_Global", lower_summary_icfsahp)
+addStyle(wb, "Lower_Level_Global", headerStyle, rows = 1, 
+         cols = 1:ncol(lower_summary_icfsahp), gridExpand = TRUE)
+
+# Sheet 4: Upper Rank Probability
+addWorksheet(wb, "Upper_Rank_Probability")
+writeData(wb, "Upper_Rank_Probability", rank_wide)
+addStyle(wb, "Upper_Rank_Probability", headerStyle, rows = 1, 
+         cols = 1:ncol(rank_wide), gridExpand = TRUE)
+
+# [NEW] Sheet 5: Upper Level Uncertainty
+addWorksheet(wb, "Upper_Uncertainty")
+writeData(wb, "Upper_Uncertainty", u_upper_summary)
+addStyle(wb, "Upper_Uncertainty", headerStyle, rows = 1, 
+         cols = 1:ncol(u_upper_summary), gridExpand = TRUE)
+
+# [NEW] Sheet 6: Lower Level Uncertainty
+addWorksheet(wb, "Lower_Uncertainty")
+writeData(wb, "Lower_Uncertainty", u_lower_summary)
+addStyle(wb, "Lower_Uncertainty", headerStyle, rows = 1, 
+         cols = 1:ncol(u_lower_summary), gridExpand = TRUE)
+
+# Sheet 7: Expert CR Values
+addWorksheet(wb, "Expert_CR_Upper")
+expert_cr_df <- data.frame(
+  Expert = names(expert_crs_upper),
+  CR = expert_crs_upper,
+  CR_Valid = expert_crs_upper <= params$cr_threshold,
+  Excluded = names(expert_crs_upper) %in% params$exclude_experts,
+  Status = case_when(
+    names(expert_crs_upper) %in% params$exclude_experts ~ "EXCLUDED (Manual)",
+    is.na(expert_crs_upper) ~ "INVALID (NA)",
+    expert_crs_upper > params$cr_threshold ~ "INVALID (CR)",
+    TRUE ~ "VALID"
+  )
+)
+writeData(wb, "Expert_CR_Upper", expert_cr_df)
+addStyle(wb, "Expert_CR_Upper", headerStyle, rows = 1, cols = 1:5, gridExpand = TRUE)
+
+# Sheet 8: Hierarchy Structure
+addWorksheet(wb, "Hierarchy_Structure")
+hier_df <- data.frame(
+  Upper_Factor = character(),
+  Lower_Factor = character(),
+  stringsAsFactors = FALSE
+)
+for (parent in names(hierarchy_structure$lower_mapping)) {
+  for (child in hierarchy_structure$lower_mapping[[parent]]) {
+    hier_df <- rbind(hier_df, data.frame(
+      Upper_Factor = parent,
+      Lower_Factor = child,
+      stringsAsFactors = FALSE
+    ))
+  }
+}
+writeData(wb, "Hierarchy_Structure", hier_df)
+addStyle(wb, "Hierarchy_Structure", headerStyle, rows = 1, cols = 1:2, gridExpand = TRUE)
+
+saveWorkbook(wb, output_file, overwrite = TRUE)
+cat(sprintf("\n✓ Excel file saved with U-Uncertainty data: %s\n", output_file))
+```
+
+
+```{r visulization}
+# =============================================================================
+# VISUALIZATION SECTION (Final v6: Full Grids on All Plots)
+# 1. Grids: Enabled BOTH Horizontal and Vertical grid lines for Violin plots.
+#    - Previously, one direction was hidden. Now all plots match Density style.
+# 2. Style: "Very Pretty" Violin (Black Border, Alpha 0.5).
+# 3. Layout: Legends Top-Left, Wrapped, High DPI.
+# =============================================================================
+
+# 1. Define Common Theme & Styles
+# -----------------------------------------------------------------------------
+paper_theme <- theme_minimal(base_size = 14) +
+  theme(
+    # Titles removed
+    plot.title = element_blank(),
+    plot.subtitle = element_blank(),
+    
+    # Axis styling
+    axis.text = element_text(color = "black"),
+    axis.title = element_text(face = "bold", size = 12),
+    
+    # Legend Styling (Top Left, Global Setting)
+    legend.position = "top",
+    legend.justification = "left", 
+    legend.direction = "horizontal",
+    legend.margin = margin(t = 5, b = 5, r = 0, l = 0), 
+    legend.box.margin = margin(l = -10),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    legend.key.size = unit(0.5, "cm"),
+    
+    # Margins
+    plot.margin = margin(t = 20, r = 20, b = 20, l = 20),
+    
+    # Grid Styling (Applied Globaly)
+    # Darker gray for visibility
+    panel.grid.major = element_line(color = "gray85", linewidth = 0.5),
+    panel.grid.minor = element_blank(),
+    
+    # Facet Strip styling
+    strip.text = element_text(face = "bold", size = 12, hjust = 0)
+  )
+
+# Define consistent layers for "Pretty Violin" style
+pretty_violin_layers <- list(
+  # Main violin: Alpha 0.5, Black Border
+  geom_violin(trim = FALSE, scale = "width", width = 1.1, alpha = 0.5, color = "black", size = 0.4),
+  
+  # Minimalist Inner Stats
+  stat_summary(fun.data = median_hilow, geom = "errorbar", width = 0, size = 0.8, color = "gray40", fun.args = list(conf.int = 0.5)),
+  stat_summary(fun = median, geom = "point", shape = 18, size = 3, color = "gray30"),
+  stat_summary(fun = mean, geom = "point", shape = 21, size = 3.5, fill = "#E74C3C", color = "white", stroke = 0.8),
+  
+  coord_flip(),
+  
+  # [FIX] Explicitly Enable ALL Grids for coord_flip
+  paper_theme + theme(
+    # In coord_flip:
+    # major.x = Original X axis (Categories) -> Becomes HORIZONTAL lines
+    # major.y = Original Y axis (Values)     -> Becomes VERTICAL lines
+    panel.grid.major.x = element_line(color = "gray85", linewidth = 0.5), 
+    panel.grid.major.y = element_line(color = "gray85", linewidth = 0.5)
+  )
+)
+
+# 2. Data Preparation
+# -----------------------------------------------------------------------------
+# Weights
+valid_upper_weights <- icfsahp_upper$criteria_weights[valid_idx, , drop = FALSE]
+upper_weights_long <- as.data.frame(valid_upper_weights) %>%
+  pivot_longer(everything(), names_to = "Criterion", values_to = "Weight") %>%
+  mutate(ColorGroup = Criterion)
+
+lower_weights_long <- global_weights_df %>%
+  filter(!is.na(Global_Weight) & Global_Weight > 0) %>%
+  select(Criterion, Global_Weight, Parent) %>%
+  rename(Weight = Global_Weight) %>%
+  mutate(ColorGroup = Parent)
+
+# Ordering
+upper_order <- upper_weights_long %>% group_by(Criterion) %>% summarise(m = mean(Weight)) %>% arrange(m) %>% pull(Criterion)
+upper_weights_long$Criterion <- factor(upper_weights_long$Criterion, levels = upper_order)
+
+lower_order <- lower_weights_long %>% group_by(Criterion) %>% summarise(m = mean(Weight)) %>% arrange(m) %>% pull(Criterion)
+lower_weights_long$Criterion <- factor(lower_weights_long$Criterion, levels = lower_order)
+
+# U-Uncertainty Prep
+u_upper_data <- as.data.frame(icfsahp_upper$u_uncertainty[valid_idx, , drop=FALSE]) %>%
+  pivot_longer(everything(), names_to = "Criterion", values_to = "U_Uncertainty") %>%
+  mutate(ColorGroup = Criterion)
+
+u_lower_list <- list()
+for (parent in names(icfsahp_lower)) {
+  res <- icfsahp_lower[[parent]]
+  if(length(res$valid) > 0 && sum(res$valid) > 0) {
+    u_lower_list[[parent]] <- as.data.frame(res$u_uncertainty[res$valid, , drop=FALSE]) %>%
+      pivot_longer(everything(), names_to = "Criterion", values_to = "U_Uncertainty") %>%
+      mutate(ColorGroup = parent)
+  }
+}
+u_lower_data <- bind_rows(u_lower_list)
+
+# Ordering for Uncertainty
+u_upper_order <- u_upper_data %>% group_by(Criterion) %>% summarise(m = mean(U_Uncertainty, na.rm=TRUE)) %>% arrange(desc(m)) %>% pull(Criterion)
+u_upper_data$Criterion <- factor(u_upper_data$Criterion, levels = u_upper_order)
+
+u_lower_order <- u_lower_data %>% group_by(Criterion) %>% summarise(m = mean(U_Uncertainty, na.rm=TRUE)) %>% arrange(desc(m)) %>% pull(Criterion)
+u_lower_data$Criterion <- factor(u_lower_data$Criterion, levels = u_lower_order)
+
+
+# 3. Plot Generation
+# -----------------------------------------------------------------------------
+
+# --- Figure 1: Upper Level Density ---
+p_density_upper <- ggplot(upper_weights_long, aes(x = Weight, fill = Criterion, color = Criterion)) +
+  geom_density(alpha = 0.4, linewidth = 0.8) +
+  scale_fill_manual(values = color_upper) +
+  scale_color_manual(values = color_upper) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1), expand = expansion(mult = c(0, 0.05))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Criteria Weight", y = "Density") +
+  paper_theme +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE), color = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_density_upper)
+ggsave(file.path(output_paths$figures, "Fig_01_Upper_Density.png"), p_density_upper,
+       width = 8, height = 5, dpi = 300)
+
+# --- Figure 2a: Lower Level Density (COMBINED) ---
+p_density_lower_combined <- ggplot(lower_weights_long, aes(x = Weight, fill = Parent, color = Parent, group = Criterion)) +
+  geom_density(alpha = 0.4, linewidth = 0.5) +
+  scale_fill_manual(values = color_upper) +
+  scale_color_manual(values = color_upper) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1), expand = expansion(mult = c(0, 0.05))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Global Weight", y = "Density") +
+  paper_theme +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE), color = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_density_lower_combined)
+ggsave(file.path(output_paths$figures, "Fig_02a_Lower_Density_Combined.png"), p_density_lower_combined,
+       width = 8, height = 6, dpi = 300)
+
+# --- Figure 2b: Lower Level Density (FACETED) ---
+p_density_lower_facet <- ggplot(lower_weights_long, aes(x = Weight, fill = Parent, group = Criterion)) +
+  geom_density(alpha = 0.4, linewidth = 0.3, color = "gray40") + 
+  facet_wrap(~Parent, scales = "free") +
+  scale_fill_manual(values = color_upper) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1), expand = expansion(mult = c(0, 0.05))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1)), breaks = scales::pretty_breaks(n=3)) +
+  labs(x = "Global Weight", y = "Density") +
+  paper_theme +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_density_lower_facet)
+ggsave(file.path(output_paths$figures, "Fig_02b_Lower_Density_Faceted.png"), p_density_lower_facet,
+       width = 10, height = 8, dpi = 300)
+
+# --- Figure 3: Upper Level Weights Violin ---
+p_violin_upper <- ggplot(upper_weights_long, aes(x = Criterion, y = Weight, fill = ColorGroup)) +
+  pretty_violin_layers +
+  scale_fill_manual(values = color_upper) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1), expand = expansion(mult = c(0.05, 0.1))) +
+  labs(x = NULL, y = "Criteria Weight") +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_violin_upper)
+ggsave(file.path(output_paths$figures, "Fig_03_Upper_Weights_Violin.png"), p_violin_upper,
+       width = 8, height = 6, dpi = 300)
+
+# --- Figure 4: Lower Level Global Weights Violin ---
+p_violin_lower <- ggplot(lower_weights_long, aes(x = Criterion, y = Weight, fill = ColorGroup)) +
+  pretty_violin_layers +
+  scale_fill_manual(values = color_upper) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1), expand = expansion(mult = c(0.05, 0.1))) +
+  labs(x = NULL, y = "Global Weight") +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_violin_lower)
+ggsave(file.path(output_paths$figures, "Fig_04_Lower_Weights_Violin.png"), p_violin_lower,
+       width = 10, height = 12, dpi = 300)
+
+# --- Figure 5: Upper Level U-Uncertainty Violin ---
+p_u_upper <- ggplot(u_upper_data, aes(x = Criterion, y = U_Uncertainty, fill = ColorGroup)) +
+  pretty_violin_layers +
+  scale_fill_manual(values = color_upper) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.1))) +
+  labs(x = NULL, y = "U-Uncertainty (Upper Level)") +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_u_upper)
+ggsave(file.path(output_paths$figures, "Fig_05_Upper_Uncertainty_Violin.png"), p_u_upper,
+       width = 8, height = 6, dpi = 300)
+
+# --- Figure 6: Lower Level U-Uncertainty Violin ---
+p_u_lower <- ggplot(u_lower_data, aes(x = Criterion, y = U_Uncertainty, fill = ColorGroup)) +
+  pretty_violin_layers +
+  scale_fill_manual(values = color_upper) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.1))) +
+  labs(x = NULL, y = "U-Uncertainty (Lower Level)") +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE))
+
+print(p_u_lower)
+ggsave(file.path(output_paths$figures, "Fig_06_Lower_Uncertainty_Violin.png"), p_u_lower,
+       width = 10, height = 12, dpi = 300)
+
+cat("\n✓ Visualizations updated: Grids are now visible on ALL plots (Violins included).\n")
+```
+
+---
+
+*Report generated on `r Sys.time()`*
